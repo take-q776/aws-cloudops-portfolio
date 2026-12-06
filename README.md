@@ -1,89 +1,142 @@
 # AWS CloudOps ポートフォリオ
 
-AWS CDK v2・TypeScriptで、EC2上のApacheを監視し、障害対応を自動化する環境を構築しました。Step FunctionsがSSM Run Commandの実行完了とHTTP応答を確認し、復旧結果をSNSで通知します。
+## プロジェクト概要
 
-**実機では、Run Commandによる手動復旧、CPUアラームのメール通知、手動起動したStep Functionsによる復旧を確認しました。** [試験結果と証跡](docs/test-results.md)に、実測値と確認範囲をまとめています。
+AWS CDK・TypeScriptで、EC2上のApacheを監視し、**手動開始後の復旧操作・正常性確認・結果通知を自動化**した運用検証環境です。東京リージョンのEC2 1台を対象に、SSMで起動処理を実行し、Step Functionsが完了を判定します。
+
+実機試験で、Run Commandによる手動復旧、CPUアラームのメール通知、Step Functionsによる復旧を確認しました。
 
 ## 作成目的
 
-AWSの設計・構築に加え、監視、調査、復旧、正常性確認、通知までの運用を経験し、繰り返す作業をコード化するために作成しました。特に「コマンドの受付」と「サービスの復旧完了」を区別して判定する設計に取り組みました。
+AWSの設計・構築から監視、調査、復旧までの運用を実践するために作成しました。コマンド受付とサービス復旧を分けて確認し、繰り返す結果確認・成否判定・通知をワークフローへまとめました。
 
-## AWS構成図
+## AWSアーキテクチャ構成図
 
-![AWS CloudOpsのネットワーク・監視・通知・復旧構成](docs/architecture.png)
+![AWS CloudOpsのサービス配置と接続](docs/architecture.png)
 
-[拡大表示（SVG）](docs/architecture.svg) / [編集用draw.io](docs/architecture.drawio) / [構成図の説明](docs/architecture.md)
+[拡大PNG](docs/architecture.png) / [編集用draw.io](docs/architecture.drawio) / [図の説明](docs/design.md#architecture)
 
-東京リージョンの単一AZ・EC2 1台の学習環境です。資源アラームはSNSへ通知し、Apache復旧は運用者がワークフローを開始します。Schedulerによる定期起動も実装していますが、既定では無効です。アラームを起点にワークフローを開始する構成は含みません。
+EC2への受信は許可せず、SSM（Systems Manager）で管理します。CloudWatch等のマネージドサービスはVPCの外にあります。IGWは外向き通信の出口です。処理の順序は下記のフロー図で示します。
 
-## 使用技術
+## 使用技術と各サービスの役割
 
-| 技術 | 用途 |
+| 技術 | このシステムでの役割 |
 |---|---|
-| AWS CDK v2・TypeScript・CloudFormation | インフラ、権限、監視、復旧フローのコード化 |
-| VPC・EC2・EBS・Amazon Linux 2023・Apache | 単一サーバーの基盤と障害試験対象 |
-| CloudWatch・CloudWatch Agent・CloudWatch Logs | CPU・メモリ・ディスク監視、Apacheログ収集、Dashboard |
-| Systems Manager | Session Managerによる管理、Run Commandによる復旧 |
-| Step Functions Standard・SNS | AWS SDK統合による復旧制御とメール通知 |
-| EventBridge Scheduler・IAM | 任意の定期起動と用途別の権限制御 |
-| Jest | 合成テンプレート、復旧フロー、シェル処理のローカル検証 |
+| CDK v2・TypeScript・CloudFormation | ネットワーク、IAM、監視、復旧フローの構成管理 |
+| VPC・IGW・EC2・EBS | Apache用の単一サーバー基盤と外向きHTTPS経路 |
+| AL2023・Apache・シェル | ローカルHTTP応答と起動・正常性確認 |
+| CloudWatch・Agent・Logs | 資源監視、Apacheログ転送、Dashboard |
+| Systems Manager | Session Managerで接続、Run Commandで復旧コマンド実行 |
+| Step Functions Standard・SNS | 待機・結果照会・分岐の制御とメール通知 |
+| Scheduler・IAM・Jest | 任意の定期起動、用途別権限、ローカル検証 |
+
+AgentはEC2内でメモリ・ディスク・ログを収集するプログラムです。
 
 ## 実装した機能
 
-- VPC、パブリックサブネット1つ、Internet Gateway、EC2 `t3.micro`、暗号化EBS `gp3 10 GiB`。
-- UserDataによるApache・CloudWatch Agentの設定。インバウンドなし、SSM接続、IMDSv2必須。
-- CPU・メモリ・ルートディスクの80%以上の継続超過アラームとSNSメール通知。
-- Apacheのアクセス／エラーログ収集（保持7日）と、3指標・アラームを表示するDashboard。
-- Apacheの起動、正常性確認、実行結果の照会、成功／失敗通知を行うStandard Workflow。
-- 同じワークフローを起動するScheduler。既定は毎日09:00（Asia/Tokyo）、状態は`DISABLED`。
+- **基盤**：1 AZ（リージョン内の独立した設備群）、パブリックサブネット1つ、t3.micro 1台、暗号化gp3 10 GiB。UserDataでApacheと監視Agentを設定。
+- **監視**：CPU・メモリ・ルートディスク80%以上の継続超過アラーム、Apacheの2ログを7日保持、Dashboard。
+- **運用自動化**：専用SSM文書で復旧し、Step Functionsが成功・失敗を通知。Schedulerは実装済み・既定無効。
 
-実装した監視・通知機能のうち、実機証跡がある範囲は下記の試験結果に限定します。
+## 技術選定理由・設計上の工夫
 
-## 設計上の工夫
+| 判断 | 利点 | 制約 |
+|---|---|---|
+| SSM管理＋受信ポートなし | SSH鍵や外部HTTP公開が不要 | Agent・IAM・通信経路に依存 |
+| SendCommand後に結果照会 | 受付だけで成功とせず、HTTP 200と本文OKまで確認 | 待機回数・時間・失敗処理が必要 |
+| Standard WorkflowのSDK統合 | Lambdaなしで待機と成否分岐を定義、履歴で追跡 | 状態遷移に課金、全体停止時の通知は保証しない |
+| 単一EC2＋NAT Gatewayなし | 小規模な検証構成に絞れる | 単一障害点とパブリックIPv4が残る |
 
-- **管理ポートを開けない**：Apacheはループバックで待ち受け、操作はSSM経由に統一。EC2の送信はHTTPSに限定しました。
-- **復旧完了まで判定する**：`SendCommand`の受付後に5秒待機し、`GetCommandInvocation`で`Status=Success`かつ`ResponseCode=0`を確認。SSM文書内で`active`・HTTP 200・本文`OK`も確認します。
-- **処理を打ち切れるようにする**：照会は最大24回、処理期限3分、ワークフロー全体5分。二重送信を避けるため、SendCommandは自動再送しません。
-- **権限と設定の範囲を絞る**：復旧対象のEC2・SSM文書・SNSトピックを固定し、Schedulerには対象ワークフローの開始だけを許可。メールアドレスは`NotificationEmail`パラメータで受け取ります。
-- **監視設定を共用する**：Agent設定を新規EC2と既存EC2で共用し、アラームとDashboardも同じメトリクス定義を使います。NAT Gateway・Lambdaを追加せず構成を抑えました。
+[詳細な設定値・権限・設計根拠](docs/design.md)
 
-## 障害検知から復旧までの流れ
+## 監視・障害対応・復旧処理の流れ
 
-1. 資源使用率の継続超過をCloudWatchが検知し、SNSで運用者へ通知します。
-2. 運用者がSSMで状況を調査します。資源アラームはApache停止を直接検知するものではありません。
-3. Apacheの停止を確認した場合、運用者がStep Functionsを空入力`{}`で開始します。
-4. ワークフローが復旧用SSM文書を実行し、待機・結果照会・成否判定を繰り返します。
-5. 正常性確認を通過すると成功通知へ、コマンド失敗や照会上限などでは失敗通知へ進みます。
+**監視・通知**：資源使用率の継続超過を通知します。Apache停止の直接検知ではありません。
 
-定期起動を有効にした場合は、障害の有無にかかわらず同じ処理を開始します。実機試験T03では手動で起動しました。
+```mermaid
+flowchart LR
+    Metrics["EC2標準CPU<br/>Agentのメモリ・ディスク"] --> Alarm["CloudWatch Alarm"]
+    Alarm -->|"ALARM遷移"| SNS["SNSメール"]
+    SNS --> Human["運用者が調査"]
+```
 
-## 実施済みの試験結果
+**障害復旧**：人がApache停止を確認し、手動で開始します。アラームからワークフローへの自動起動はありません。
 
-2026年12月5日、`ap-northeast-1`で各1回実施した記録です。
+```mermaid
+flowchart TD
+    Human["運用者が開始"] --> SF["Step Functions"]
+    SF --> SSM["SSMで起動・HTTP確認"]
+    SSM --> Poll["待機・実行結果照会"]
+    Poll --> Judge{"成否判定"}
+    Judge -->|"成功"| OK["SNS成功通知"]
+    Judge -->|"失敗・上限到達"| NG["SNS失敗通知"]
+```
 
-| 試験 | 実測結果 |
+照会は5秒間隔・最大24回、処理期限3分、全体上限5分。[監視フローと操作手順](docs/operations.md) / [成功・失敗判定の詳細](docs/design.md#workflow)
+
+## 障害試験結果
+
+2026年12月5日、ap-northeast-1で各1回記録しました。
+
+| 試験 | 確認した結果 |
 |---|---|
-| T01 Apache停止・Run Command手動復旧 | `inactive`・HTTP接続失敗から、手動コマンド成功後に`active`・HTTP 200へ復旧。ログ上の停止→サービス起動は約3分5秒。 |
-| T02 しきい値変更による通知試験 | CPUアラームを一時的に0.5%へ変更し、`OK → ALARM`とSNSメール受信を確認。 |
-| T03 Apache停止・Step Functions復旧 | 手動開始後、SSM結果`Success`・終了コード0、HTTP 200／本文`OK`、`RecoverySucceeded`、成功メールを確認。ワークフロー実行時間は5.653秒。 |
+| [T01 手動復旧](docs/test-results.md#t01) | Run Command成功後、active・HTTP 200へ復旧。サービス停止→起動は約3分5秒 |
+| [T02 しきい値変更による通知試験](docs/test-results.md#t02) | CPUしきい値を0.5%へ変更し、OK → ALARMとメール受信を確認 |
+| [T03 Step Functions復旧](docs/test-results.md#t03) | 手動開始後、SSMのSuccess・終了コード0、HTTP 200／OK、成功メールを確認。実行時間5.653秒 |
 
-T01とT03は計測区間が異なるため、短縮率は算出していません。[試験結果](docs/test-results.md)には12枚の証跡と計測根拠を掲載しています。メモリ・ディスクの実データ表示／通知、CloudWatchへのログ到着／保持、Dashboard表示、Scheduler定期起動、失敗・タイムアウト通知の実機確認は実績に含めていません。IAM見直し後の実機回帰試験も未実施です。
+T01はサービス停止から起動、T03はワークフローの開始から終了を計測しています。[試験結果と12枚の証跡](docs/test-results.md)に、計測の根拠をまとめています。
 
-## 設計書・運用手順
+ローカルでは、AWSを呼ばないJest 37件（テンプレート・復旧分岐・模擬シェル）が成功しています。
 
-- [要件定義書](docs/requirements.md)
-- [基本設計書](docs/basic-design.md)
-- [詳細設計書](docs/detailed-design.md)
-- [構成図と編集方法](docs/architecture.md)
-- [監視設定の適用・確認手順](docs/monitoring-operations.md)
-- [Apache復旧の実行・調査手順](docs/recovery-operations.md)
-- [障害試験結果・証跡](docs/test-results.md)
+## 環境構築・デプロイ・動作確認手順
 
-ローカル検証は`npm ci`、`npm run build`、`npm run test -- --runInBand`、`npx cdk synth`の順に実行できます。AWSへのデプロイは別途必要で、EC2・EBS・パブリックIPv4・CloudWatchなどには料金が発生します。
+[構築・削除手順](docs/deployment.md)で、ツール、AWS認証、パラメータ、コマンドの意味を確認できます。
 
-## 学んだこと
+<details>
+<summary>ローカル検証コマンドと構築の流れ</summary>
 
-- サービスが起動していることと、HTTPが正常に応答することは別の確認が必要だと学びました。
-- 非同期APIでは受付だけで完了とせず、結果照会と終了条件を含めて運用手順を設計する必要があると分かりました。
-- メトリクスの名前・次元・周期を一致させることと、表示確認・通知確認・ログ収集確認を分けることが、監視の検証に役立ちました。
-- 手動対応のうち実行結果の確認・成否判定・通知をワークフローへ移せました。一方、計測条件が異なる結果から性能向上を主張せず、証跡に基づいて成果を説明する大切さも学びました。
+```bash
+# 取得とローカル検証（AWSリソースを作らない）
+git clone https://github.com/take-q776/aws-cloudops-portfolio.git
+cd aws-cloudops-portfolio
+npm ci
+npm run build
+npm run test -- --runInBand
+npx cdk synth
+```
+
+AWS認証後にbootstrap → diff → NotificationEmailを指定してdeploy → SNS購読承認 → SSM・HTTP・監視の確認を行います。環境が不要になったらdestroyし、残存リソースを確認します。AWSに変更するコマンドと注意点は[構築手順](docs/deployment.md#deploy)・[削除手順](docs/deployment.md#cleanup)を参照してください。
+
+</details>
+
+## セキュリティ対策
+
+EC2の受信なし・送信TCP 443、IMDSv2必須、EBS暗号化、SSH鍵なし。復旧対象と通知先を固定し、Schedulerには対象ワークフローの開始だけを許可します。実通知先はソースへ書かず、証跡の識別情報はマスクしています。[IAM設計](docs/design.md#iam)
+
+## コスト最適化
+
+EC2 1台、カスタムメトリクス2系列、ログ保持7日、T3 Standardとし、NAT Gatewayを省いて構成と保存量を抑えています。EC2停止中も残るEBS等の費用と、検証終了後の削除対象は[コスト設計](docs/design.md#cost)・[削除手順](docs/deployment.md#cleanup)にまとめています。
+
+## ディレクトリ構成
+
+```text
+bin/        CDKアプリの入口
+lib/        基盤・監視・IAM・復旧ワークフロー
+assets/     Agent設定と復旧シェル
+scripts/    既存EC2向けAgent設定スクリプトの生成
+test/       テンプレート・制御・シェルのテスト
+docs/       設計・構築・運用・試験結果、構成図、evidence/
+```
+
+## 詳細資料へのリンク
+
+| 確認したいこと | 資料 |
+|---|---|
+| なぜこの構成か、設定値・権限は何か | [設計書](docs/design.md) |
+| 同じ環境を構築・削除するには | [構築・削除手順](docs/deployment.md) |
+| 接続、監視、復旧、失敗調査を行うには | [運用手順](docs/operations.md) |
+| 実機で何を確認したか | [試験結果・証跡](docs/test-results.md) |
+
+## 構成上の制約
+
+単一AZ・単一EC2の学習用構成です。可用性や通知に関する制約は[設計書](docs/design.md#limits)、実機で確認した範囲は[試験結果](docs/test-results.md#scope)に記載しています。
