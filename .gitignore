@@ -1,0 +1,19 @@
+*.js
+!jest.config.js
+*.d.ts
+node_modules
+
+# CDK asset staging directory
+.cdk.staging
+cdk.out
+
+# ローカルの認証情報・秘密鍵は公開しない。
+.env
+.env.*
+!.env.example
+.aws/
+*.pem
+*.key
+
+# Windowsのダウンロード属性は公開対象に含めない。
+*:Zone.Identifier
