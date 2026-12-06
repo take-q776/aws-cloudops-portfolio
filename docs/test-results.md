@@ -1,141 +1,67 @@
-# AWS CloudOps ポートフォリオ
+# 障害試験結果
 
-東京リージョン（`ap-northeast-1`）に、Apacheを稼働させるEC2の監視・通知・復旧をAWS CDKで構築した。Apacheを意図的に停止させ、**Run Commandでの手動復旧と、Step Functionsでの復旧後にHTTP 200へ戻ること**を確認した。CPUアラームからのSNSメール通知も、しきい値を一時変更して検証した。
+実施日：2026年12月5日 ／ リージョン：`ap-northeast-1` ／ 記録した試験回数：**T01・T02・T03それぞれ1回**。
 
-## 作成目的
+Apache停止時の状態、復旧後のHTTP応答、アラーム遷移、メール通知を実機で確認した。証跡は識別情報を不透明な単色でマスク済みで、試験結果・実測値は保持している。
 
-障害の検知、調査、復旧、正常性確認、通知という運用の流れを再現し、復旧手順を実行結果の確認まで含めてコード化する。転職用ポートフォリオとして、構成の選定理由と、試験で確認できた範囲を示す。
+## T01 Apache停止・Run Commandでの手動復旧
 
-## 構成図
-
-```mermaid
-flowchart TD
-    Operator["運用者"] -->|"手動開始"| SF["Step Functions Standard"]
-    Scheduler["EventBridge Scheduler（初期状態は無効）"] -->|"定期起動"| SF
-    SF -->|"コマンド送信・実行結果確認"| SSM["Systems Manager Run Command"]
-    Operator -->|"手動復旧"| SSM
-    Operator -->|"Session Managerで接続"| EC2
-    subgraph Network["VPC・パブリックサブネット"]
-        EC2["EC2・Amazon Linux 2023・Apache"]
-    end
-    SSM -->|"Apache起動・ローカルHTTP確認"| EC2
-    EC2 -->|"CPU・メモリ・ディスク・Apacheログ"| CW["CloudWatch"]
-    CW -->|"アラーム通知"| SNS["SNSメール通知"]
-    SF -->|"復旧結果通知"| SNS
-```
-
-## 使用技術と選定理由
-
-| 技術 | 役割と選定理由 |
+| 項目 | 内容 |
 |---|---|
-| AWS CDK v2・TypeScript・CloudFormation | インフラと運用フローの定義をコードにまとめ、変更差分を確認してから適用する。 |
-| VPC・EC2・Amazon Linux 2023・Apache | EC2 1台でWebサーバーの停止と復旧を再現する。 |
-| CloudWatch・CloudWatch Agent・SNS | EC2標準のCPUメトリクスと、Agentが収集するメモリ・ディスクのメトリクスやApacheログを確認し、アラームと復旧結果をメールで通知する。 |
-| Systems Manager | Session Managerで調査し、Run Commandで復旧コマンドを実行する。 |
-| Step Functions Standard | 待機、結果確認、成否分岐、通知を定義し、実行履歴を確認できる。AWS SDK統合でSSMとSNSを直接呼び出す。 |
-| EventBridge Scheduler | 復旧ワークフローを定時に起動するための構成。試験環境で意図せず動き続けることを避けるため、初期状態は無効にする。 |
+| 目的 | Apache停止後、人がRun Commandを実行して復旧できることを確認する。 |
+| 前提条件 | EC2とApacheが稼働し、Session Manager接続とRun Command実行が可能であること。 |
+| 実施手順 | 停止前の状態を確認し、Session ManagerでApacheを停止。状態とHTTP応答を確認後、Run Commandで起動し、出力と実機のHTTP応答を確認した。 |
+| 期待結果 | 停止時はinactive・HTTP接続失敗。起動コマンドが成功し、復旧後はactive・HTTP 200となる。 |
+| 実測結果 | 停止前はactive・HTTP 200、停止後はinactive・curlの表示000。Run Commandは成功・ResponseCode=0。復旧後はactive・HTTP 200。 |
+| 復旧時間 | ログ上のサービス停止→起動は約3分5秒。停止から担当者によるHTTP確認までの時間は未計測。 |
+| 考察 | 人が停止操作、Run Commandの起動操作、コマンド結果の確認、復旧後のHTTP確認を担当した。 |
 
-## 監視と運用自動化の設計
+証跡：[停止前後](evidence/t01-apache-stopped.png) ／ [Run Command成功](evidence/t01-run-command-success.png) ／ [復旧後のHTTP・journal](evidence/t01-http-recovered.png)
 
-- **監視**。CloudWatchでCPU・メモリ・ディスクを監視する。CPUアラームの設計値は、5分間の平均が2点とも80%以上。ApacheのアクセスログとエラーログはCloudWatch Logsで確認する。
-- **復旧手順**。SSMドキュメントにApacheの設定チェック、サービス起動、`systemctl` による稼働確認、`/health.txt` のHTTP 200と本文 `OK` の確認をまとめた。
-- **成功判定**。`SendCommand` の受付後、`Wait` と `Choice` で `GetCommandInvocation` を確認し、`Status=Success` かつ `ResponseCode=0` で成功通知へ進む。ポーリング回数と処理時間に上限を設け、失敗・タイムアウトの通知経路を実装した。
-- **操作の比較**。手動復旧では人がRun Commandを実行し、結果とHTTP応答を確認する。ワークフローでは、人が開始した後のコマンド実行、正常性確認、成否判定、通知を自動化した。CloudWatchのアラームはSNSに通知し、復旧フローの起動は手動実行またはSchedulerが担う。
+## T02 しきい値変更による通知試験
 
-## 障害試験結果
+| 項目 | 内容 |
+|---|---|
+| 目的 | CPUアラームからSNSメールまでの通知経路を確認する。 |
+| 前提条件 | CPUメトリクスに実データがあり、CPUアラームとSNSメール購読が設定されていること。 |
+| 実施手順 | 通常のしきい値80%・状態OKを確認。CPUアラームを一時的に0.5%へ変更し、状態遷移と受信メールを確認した。 |
+| 期待結果 | 5分平均の2点が試験しきい値以上になるとOKからALARMへ遷移し、メールが届く。 |
+| 実測結果 | CPUの5分平均2点（約0.933%、約0.908%）が0.5%以上となり、OK → ALARM。SNSメールを受信し、遷移時刻13:54:36（日本時間、メール記載04:54:36 UTC）を確認した。 |
+| 復旧時間 | 未計測。サービス復旧を対象としない通知試験。 |
+| 考察 | しきい値変更による通知試験であり、CPUに80%以上の負荷をかけた試験ではない。試験後に80%へ戻したことは証跡上確認できない。 |
 
-2026年12月5日、東京リージョンでの試験記録（各1回分）。証跡は公開用に識別情報を不透明な単色でマスクし、試験結果の画素・実測値は変更していない。
+証跡：[通常設定](evidence/t02-cpu-alarm-baseline.png) ／ [試験しきい値0.5%](evidence/t02-cpu-alarm-test-threshold.png) ／ [ALARM](evidence/t02-cloudwatch-alarm.png) ／ [通知メール](evidence/t02-alarm-email.png)
 
-| 試験 | 確認した結果 | 証跡 |
+## T03 Apache停止・Step Functionsによる復旧
+
+| 項目 | 内容 |
+|---|---|
+| 目的 | 手動開始後のコマンド実行、実行結果の確認、成否判定、通知をワークフローで行えることを確認する。 |
+| 前提条件 | 復旧SSM文書・Standard Workflow・SNSが配置され、対象EC2がSSMから操作可能であること。 |
+| 実施手順 | Session ManagerでApacheを停止し、状態とHTTP応答を確認。Step Functionsを手動起動し、実行履歴・SSM結果・メール・実機のHTTP応答を確認した。 |
+| 期待結果 | 待機・GetCommandInvocation・Choiceを経て、Status=SuccessかつResponseCode=0で成功通知へ進む。ApacheはactiveとなりHTTP 200と本文OKを返す。 |
+| 実測結果 | 停止時はinactive・curlの表示000。SSM結果はStatus=Success・ResponseCode=0、標準出力はactive・HTTP 200・body OK。ワークフローは成功しRecoverySucceededに到達。実機でもactive・HTTP 200を確認し、成功メールを受信した。 |
+| 復旧時間 | 停止からHTTP復帰までの時間は未計測。 |
+| ワークフロー実行時間 | 5.653秒（約6秒）。14:47:34.898 → 14:47:40.551（日本時間）。 |
+| 考察 | 人は停止とワークフロー開始を担当し、開始後はStep Functionsが実行結果の確認・成否判定・通知を担当した。SendCommandの受付だけで成功としていないことを実行履歴で確認した。 |
+
+証跡：[Apache停止](evidence/t03-apache-stopped.png) ／ [Wait・結果照会を経る成功経路](evidence/t03-get-command-invocation-success.png) ／ [実行時間・SSM結果](evidence/t03-step-functions-success.png) ／ [復旧後HTTP](evidence/t03-http-recovered.png) ／ [復旧成功メール](evidence/t03-recovery-email.png)
+
+## 計測区間と結果の扱い
+
+| 試験 | 復旧時間 | 計測の根拠 |
 |---|---|---|
-| T01 手動復旧 | Apacheは停止前の `active`・HTTP 200から、停止後に `inactive`・接続失敗（curlの表示は `000`）となった。Run Commandは終了コード0で成功し、Session Managerで再び `active`・HTTP 200を確認した。 | [停止前後](evidence/t01-apache-stopped.png)・[Run Command](evidence/t01-run-command-success.png)・[復旧後](evidence/t01-http-recovered.png) |
-| T02 しきい値変更による通知試験 | 通常設定はCPUしきい値80%で状態は `OK`。試験用に0.5%へ下げると、5分平均の直近2点（約0.933%、約0.908%）が条件を満たした。SNSメールで13:54:36（日本時間）の `OK → ALARM` 遷移を確認した。 | [通常設定](evidence/t02-cpu-alarm-baseline.png)・[試験設定](evidence/t02-cpu-alarm-test-threshold.png)・[ALARM画面](evidence/t02-cloudwatch-alarm.png)・[通知メール](evidence/t02-alarm-email.png) |
-| T03 復旧フロー | Apache停止・HTTP接続失敗を確認してStep Functionsを手動起動。SSMの実行結果は `Status=Success`、`ResponseCode=0`。標準出力に `active, HTTP 200, body OK` が記録され、成功通知を経て `RecoverySucceeded` に到達した。Session ManagerでもHTTP 200を確認し、同じ実行の成功メールを受信した。 | [停止](evidence/t03-apache-stopped.png)・[成功経路](evidence/t03-get-command-invocation-success.png)・[実行詳細・SSM結果](evidence/t03-step-functions-success.png)・[HTTP確認](evidence/t03-http-recovered.png)・[成功メール](evidence/t03-recovery-email.png) |
+| T01 | 約3分5秒（サービス停止→起動） | 復旧後のjournalのStopped 05:39:56とStarted 05:43:01の差。起動完了はRun Command終了時刻とも一致する。 |
+| T03 | 未計測（停止→HTTP復帰） | 停止時刻と担当者のHTTP確認時刻を特定できない。 |
 
-### ログから確認できる所要時間
-
-| 試験 | 時間 | 計測区間と根拠 |
-|---|---:|---|
-| T01 手動復旧 | **約3分5秒** | Apacheの停止からサービス起動完了までの概算。復旧後のjournalにある `Stopped`（05:39:56）と、Run Commandの終了時刻に一致する `Started`（05:43:01）の差。 |
-| T03 復旧フロー | **5.653秒（約6秒）** | Step Functionsの開始（14:47:34.898）から終了（14:47:40.551）までの実測値（日本時間）。この間にワークフロー内でHTTP 200と本文 `OK` を確認した。 |
-
-T01・T03とも、担当者がSession ManagerでHTTP 200を確認した時刻は記録されていない。T03はApacheの停止時刻も特定できないため、停止から手動でのHTTP確認までの時間と、手動復旧に対する短縮率は算出していない。
-
-**検証範囲**　T02ではしきい値を変更して通知経路を検証した。試験後に80%へ戻したことは証跡上未確認。Schedulerによる定期起動と失敗・タイムアウト時の通知は未確認。
-
-### 実機で確認した範囲
-
-| 項目 | 証跡に基づく結果 | 未確認・未実施の範囲 |
+| 別計測 | 実測値 | 区間 |
 |---|---|---|
-| T01 Run Commandによる手動復旧 | 停止・手動コマンド成功・active・HTTP 200 | 人がHTTP 200を確認した時刻は未確認 |
-| T02 CPUアラーム・SNSメール通知 | しきい値0.5%でOK → ALARM、メール受信 | 実負荷80%の試験ではない。試験後80%への復元は未確認 |
-| T03 Step Functions手動起動による復旧 | Status=Success・ResponseCode=0、HTTP 200/OK、成功通知、RecoverySucceeded、実行時間5.653秒 | 停止からHTTP確認までの復旧時間は未計測 |
-| CPUメトリクス表示 | CPUUtilizationのグラフを確認 | メモリ・ルートディスクの実系列と次元の表示は未確認 |
-| メモリ・ディスクのアラーム通知 | 未確認 | アラーム一覧のOK表示は通知試験の代わりにならない |
-| Apacheアクセスログ収集 | 未確認 | ローカルログ・journalの表示はCloudWatch Logs到着の証跡ではない |
-| Apacheエラーログ収集・7日保持 | 未確認 | ログ到着と実リソースの保持期間を別途確認する |
-| Dashboardの実データ表示 | 未確認 | コード定義とsynthのみで実績にしない |
-| Scheduler定期起動 | 未確認 | 起動と信頼条件変更後の実機回帰は未実施 |
-| 復旧失敗・タイムアウトのSNS通知 | 未確認 | ローカル分岐テストと実機通知試験を区別する |
-| 今回のIAM変更後の回帰 | 未実施 | 12月5日の成功は変更前の証跡。[実機回帰手順](iam-regression.md)に従う |
+| T03 ワークフロー実行時間 | 5.653秒 | Step Functions開始→終了。処理内でHTTP 200と本文OKを確認。 |
 
-現在の稼働・削除状況、請求額、費用確認日は未確認。T01の約3分5秒はログ上のサービス停止から起動完了まで、T03の5.653秒はワークフロー実行時間であり、両者から短縮率は算出しない。
+T01・T03とも担当者がHTTP 200を確認した時刻は記録していない。計測区間が異なり、試験も各1回のため、両者から短縮率や一般的な復旧性能は算出しない。curlの`000`はHTTPステータスコードではなく、接続失敗時の表示である。各試験の成功動作は上記の実測として示し、記録のない総合合否は未確認とする。
 
-## セキュリティとコスト対策
+## 検証範囲
 
-- **アクセス制御**。EC2のセキュリティグループはインバウンドを開けず、操作にはSession Managerを使う。IMDSv2を必須にし、EBSを暗号化する。
-- **IAM**。`ssm:SendCommand` は対象EC2と復旧用SSMドキュメントに、`sns:Publish` は通知先トピックに、Schedulerの `states:StartExecution` は復旧用ステートマシンに絞る。
-- **コスト**。EC2は `t3.micro` 1台とし、NAT Gateway・ALB・RDSを作成しない。Apacheのログ保存期間は7日。利用後はスタックを削除し、残存リソースを確認する。主な費用確認先はEC2、EBS、パブリックIPv4、CloudWatch、Step Functions。請求額・費用確認日は未確認。 [AWSのパブリックIPv4料金](https://aws.amazon.com/vpc/pricing/)
+CPUメトリクスのグラフ表示、CPUアラームの通知、Apacheの復旧成功を確認した。メモリ・ディスクの実系列表示／通知、ApacheログのCloudWatch到着／7日保持、Dashboardの実データ表示、Scheduler定期起動、失敗・タイムアウト時のメール通知は実機証跡がなく、実績に含めない。ローカルログ表示やアラーム一覧のOK表示だけでは、ログ収集・通知を確認したことにはしない。
 
-## デプロイと削除
-
-AWS CLIの名前付きプロファイル `portfolio` のリージョンを東京に設定し、リポジトリのルートで実行する。CDKのブートストラップは、このアカウントとリージョンへの初回デプロイ時に実行する。
-
-```bash
-aws configure set region ap-northeast-1 --profile portfolio
-aws sts get-caller-identity --profile portfolio
-npm install
-npm run build
-npx cdk bootstrap --profile portfolio
-npx cdk synth CloudOpsLabStack --profile portfolio
-```
-
-通知先を指定してCloudFormationの変更セットを作る。実際のデプロイは、既存リソースの変更内容を確認した後、CloudFormationコンソールから変更セットを実行して行う。更新時は `UPDATE_COMPLETE` を確認し、SNSから届く購読確認メールで承認する。 [CDK deploy](https://docs.aws.amazon.com/cdk/v2/guide/ref-cli-cmd-deploy.html)
-
-```bash
-npx cdk deploy CloudOpsLabStack --profile portfolio \
-  --parameters "CloudOpsLabStack:NotificationEmail=your-email@example.com" \
-  --method=prepare-change-set \
-  --change-set-name ApacheRecoveryWithScheduler
-```
-
-検証を終えて環境が不要になったら、次のコマンドでスタックを削除する。削除後は、保持ポリシーで残ったリソースや別スタックのCDKブートストラップリソースを確認する。 [CDK destroy](https://docs.aws.amazon.com/cdk/v2/guide/ref-cli-cmd-destroy.html)
-
-```bash
-npx cdk destroy CloudOpsLabStack --profile portfolio
-```
-
-### 撤去対象と確認記録
-
-以下は今後の確認方法であり、今回AWSへの削除・照会は行っていない。確認した証拠がないため、確認日・結果は未確認のまま記録する。実際に確認した際は日時とタイムゾーン、証跡の保存先を追記する。
-
-| 撤去対象 | 確認方法（将来実施） | 確認日 | 結果 |
-|---|---|---|---|
-| CloudOpsLabStack | CloudFormationでDELETE_COMPLETEまたは削除完了履歴を確認し、残存リソースを個別確認 | 未確認 | 未確認 |
-| EC2・ルートEBS・パブリックIPv4 | EC2の終了、対象EBSの消滅、自動割当IPv4の解放を確認 | 未確認 | 未確認 |
-| VPC・サブネット・IGW・ルート・SG | CloudFormationリソース一覧とVPC画面で対象の消滅を照合 | 未確認 | 未確認 |
-| CloudWatchアラーム・Dashboard | 対象の3アラームとDashboardが削除されたことを確認 | 未確認 | 未確認 |
-| Apacheの2ロググループ | /portfolio/apache/access・/portfolio/apache/errorの消滅を確認 | 未確認 | 未確認 |
-| SNSトピック・メール購読 | 対象トピックと購読の消滅を確認 | 未確認 | 未確認 |
-| Step Functions・復旧SSM文書 | ステートマシンとPortfolio-RecoverApacheの削除を確認 | 未確認 | 未確認 |
-| Scheduler・IAMロール・インスタンスプロファイル | Scheduleとアプリ用ロール・ポリシー・プロファイルの消滅を確認。既定Schedule Groupはアプリ専用リソースではない | 未確認 | 未確認 |
-| CDKToolkit（別スタック） | アプリ削除とは別にCloudFormationで存在・利用者とS3等の資産を確認。共有の可能性があるためこの手順で削除しない | 未確認 | 未確認 |
-| 請求額・費用確認 | 請求データの反映を待ち、対象サービス・期間・リージョンを絞って請求／Cost Explorerを確認 | 未確認 | 未確認 |
-
-ログ保持7日はログイベントの保存期間であり、EC2・EBS・アラーム・Dashboard・ロググループ等が7日後に自動削除される意味ではない。EC2停止中もEBS等は残り、アプリのdestroyだけでは別スタックCDKToolkitの資産は削除されない。現在の稼働状態と削除結果、請求額、費用確認日はすべて未確認。
-
-## 今後の改善点
-
-- 手動復旧とStep Functionsによる復旧を同じ計測条件で複数回実施し、停止からHTTP復帰までの実測値を比較する。
-- Schedulerからの定期起動と、復旧失敗・タイムアウト時のSNS通知を検証する。
-- Apacheの稼働状態を直接検知する監視を追加し、障害検知を起点とした復旧の起動を検討する。
+T01〜T03は2026年12月5日の構成に対する記録であり、その後のIAM見直し後の実機回帰試験は未実施。現在のコードの全動作を保証する記録ではない。再確認する項目は[監視手順](monitoring-operations.md)と[復旧手順](recovery-operations.md)に記載する。
