@@ -2,6 +2,16 @@
 
 AWS CDK v2・TypeScriptで、運用者が手動でStep Functionsを開始した後の**Apache起動・正常性確認・SNSでの結果通知を自動化**する環境を構築しました。CloudWatchはEC2のCPU・メモリ・ルートディスク使用率を監視し、アラームをSNSへ通知します。
 
+## 作成目的
+
+これまでのAWS構築・監視運用・運用自動化の実務経験を活かし、要件定義から設計・構築・障害試験までを一貫して実施することを目的としました。
+
+- AWS CDKによるインフラ構築のコード化と再現性の確保
+- CloudWatchによるリソース監視・障害通知
+- Systems Manager・Step Functionsによる復旧作業の自動化
+- セキュリティとコストを考慮したAWS環境の設計
+- 実機試験による設計・実装内容の検証
+
 ## AWS構成図
 
 ![AWS CloudOpsのサービス配置と接続](docs/architecture.png)
