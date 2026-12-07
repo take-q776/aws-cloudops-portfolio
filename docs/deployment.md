@@ -2,7 +2,7 @@
 
 [README](../README.md) / [設計](design.md) / [運用](operations.md) / [試験結果](test-results.md)
 
-検証用AWSアカウントで環境を構築・確認・削除する手順。ローカル検証と、AWSリソースを作成・変更・削除する操作を分けて記載する。
+ローカルPCのBashで順に実行する。
 
 ## 目次
 
@@ -11,162 +11,158 @@
 <a id="prerequisites"></a>
 ## 1. 必要なツールと前提条件
 
-コマンドはローカルPCのBash（Linux・macOS・WSL等）から実行する。以下はローカル検証に使用したバージョンで、依存関係はpackage-lock.jsonで固定する。
+| 導入方法 | ツール | 確認済みバージョン |
+|---|---|---|
+| 事前 | Node.js / npm | 26.14.0 / 11.21.3 |
+| 事前 | AWS CLI | 2.43.2 |
+| 事前 | Git / Bash | 2.53.0 / 5.3.9 |
+| npm ci | CDK CLI / aws-cdk-lib | 2.1149.0 / 2.278.0 |
+| npm ci | TypeScript / Jest | 7.0.2 / 30.5.2 |
 
-| ツール | 確認環境・用途 |
-|---|---|
-| Node.js / npm | 26.14.0 / 11.21.3。CDKアプリ・テストの実行 |
-| AWS CDK CLI / aws-cdk-lib | 2.1149.0 / 2.278.0。CLIはプロジェクト内のものをnpxで使用 |
-| TypeScript / Jest | 7.0.2 / 30.5.2 |
-| AWS CLI | v2（確認環境2.43.2）。認証・アカウント確認・運用操作 |
-| Git / Bash | 確認環境2.53.0 / 5.3.9 |
-
-AWSアカウント、東京リージョンの利用権限、SNSメールを受信できる宛先が必要。SSOを使う場合は利用可能なIAM Identity Center設定を事前に用意する。CDKの実行者にはCloudFormation、IAM、各対象サービスの作成・更新権限が必要で、EC2のノードロールとは分離する。
+CDKはnpxで実行する。検証用アカウント・デプロイ権限・通知先が必要。EC2等は課金対象。
 
 <a id="clone"></a>
 ## 2. リポジトリ取得
 
 ```bash
-# リポジトリを取得して、そのルートへ移動する
 git clone https://github.com/take-q776/aws-cloudops-portfolio.git
 cd aws-cloudops-portfolio
-# ロックファイルどおりに依存関係をインストールする
 npm ci
 ```
-
-以降のnpm・CDKコマンドはこのディレクトリから実行する。Node.js・npm・AWS CLIは`node --version`、`npm --version`、`aws --version`で確認できる。
 
 <a id="local-validation"></a>
 ## 3. ローカル検証（AWSリソースを作らない）
 
 ```bash
-# TypeScriptを型検査する（noEmit設定）
-npm run build
-# テンプレート・復旧分岐・模擬コマンドのテストを実行する
-npm run test -- --runInBand
-# CloudFormationテンプレートをcdk.outへ生成する
+npm run build # 型検査
+npm run test -- --runInBand # テスト
 npx cdk synth CloudOpsLabStack --lookups=false
 ```
 
-期待結果は終了コード0。テンプレートの主な確認点はEC2・サブネット各1つ、NATなし、受信ルールなし、アラーム3つ、ロググループ2つ・保持7日、Standard Workflow、復旧SSM文書、SchedulerのDISABLED。メールアドレスの実値はsynthには不要。
-
-ローカルテストは合成テンプレートと制御ロジックを検証する。AWS上の接続・通知は[デプロイ後の動作確認](#verify)で確認する。
+期待結果：終了コード0、cdk.outへテンプレート生成。
 
 <a id="authentication"></a>
 ## 4. AWS CLI認証と対象確認
 
-既存の認証プロファイルを`portfolio`という名前で用意する。以下はIAM Identity Centerを利用できる環境での例。
+認証は`aws login`を使用。AWS CLI 2.32.0以降と`SignInLocalDevelopmentAccess`相当のIAM権限が必要。[公式手順](https://docs.aws.amazon.com/cli/latest/userguide/cli-configure-sign-in.html)
 
 ```bash
-# 初回だけ：SSOの開始URL・リージョン・利用アカウント／ロール等を対話設定する
-aws configure sso --profile portfolio
-# サインインする。セッション期限切れ時も再実行する
-aws sso login --profile portfolio
-# 操作リージョンと実際の認証先を確認する
 aws configure set region ap-northeast-1 --profile portfolio
+aws login --profile portfolio
 aws sts get-caller-identity --profile portfolio
+aws configure get region --profile portfolio
 ```
 
-SSO以外では、利用可能な一時認証情報で同名のプロファイルを構成する。[AWS CLIの認証設定](https://docs.aws.amazon.com/cli/latest/userguide/cli-chap-authentication.html)を参照する。アクセスキー・トークン・CLI設定はリポジトリへ保存しない。`get-caller-identity`のアカウント・ロールが意図した検証先であることを確認し、出力を公開資料へ貼らない。アプリのリージョンはコード上もap-northeast-1で固定している。
+ブラウザでIAM主体を選び、Account・Arn・リージョンを確認する。期限切れは同じログインを再実行。出力は公開しない。
+
+**IAM Identity Center利用時は、上のaws loginだけを次に置き換える：**
+
+```bash
+aws configure sso --profile portfolio  # 初回設定
+aws sso login --profile portfolio
+```
+
+リージョン設定・対象確認は共通。期限切れはsso loginを再実行する。
 
 <a id="deploy"></a>
 ## 5. Bootstrap・差分確認・デプロイ（AWSを変更する）
 
 ### 5.1 初回のBootstrap
 
+CDKToolkit未作成の場合のみ実行する。
+
 ```bash
-# 確認済みアカウントを変数へ取得し、東京を明示してCDK基盤を用意する
 portfolio_account_id=$(aws sts get-caller-identity --profile portfolio --query Account --output text)
 npx cdk bootstrap "aws://$portfolio_account_id/ap-northeast-1" --profile portfolio
 unset portfolio_account_id
 ```
 
-`CDKToolkit`という別スタックに資産用S3等を作る。同一アカウント・リージョンに利用可能なBootstrapがあれば再作成は不要。既定ではCloudFormation実行ロールにAdministratorAccessが付くため、共有・本番環境では実行ポリシーを別途設計する。共有のCDKToolkitの設定を変更しない。[Bootstrapの仕様](https://docs.aws.amazon.com/cdk/v2/guide/ref-cli-cmd-bootstrap.html)
+CDKToolkitは別スタック。既定のCloudFormation実行ロールはAdministratorAccess。既存共有基盤の変更を避け、共有利用の権限は別途設計する。
 
 ### 5.2 差分と入力の確認
 
 ```bash
-# デプロイ済みテンプレートと比較する。変更セットは作らない
 npx cdk diff CloudOpsLabStack --profile portfolio --method template
 ```
 
-初回は新規リソースの一覧、更新時は置換・削除・IAM差分を確認する。`--method template`は置換判定の精度に制約があるため、重要な更新では変更セットも確認する。特に最新AMIの参照、UserData変更、固定名のロググループ・SSM文書の競合に注意する。[diffの仕様](https://docs.aws.amazon.com/cdk/v2/guide/ref-cli-cmd-diff.html)
-
-| 入力 | 指定方法 | 既定 |
-|---|---|---|
-| NotificationEmail | CloudFormationパラメータ、必須 | なし |
-| recoveryScheduleEnabled | CDK context。trueだけ有効 | DISABLED |
-| recoveryScheduleExpression | CDK context | cron(0 9 * * ? *)、Asia/Tokyo |
+IAM拡大・削除、AMI・UserData更新によるEC2再起動／置換を確認。変更セットを作らないため置換判定は概算。
 
 ### 5.3 デプロイ
 
+必須のNotificationEmailを入力し、差分・承認内容を確認する。
+
 ```bash
-# 実通知先をソースやコマンド履歴へ直接書かず、対話入力する
-read -r -s -p '通知先メール: ' portfolio_notification_email
+read -r -s -p '通知先メール: ' portfolio_email
 printf '\n'
 npx cdk deploy CloudOpsLabStack --profile portfolio \
-  --parameters "CloudOpsLabStack:NotificationEmail=$portfolio_notification_email" \
+  --parameters "CloudOpsLabStack:NotificationEmail=$portfolio_email" \
   --require-approval broadening
-unset portfolio_notification_email
+unset portfolio_email
 ```
 
-このコマンドは実際にAWSリソースを作成・更新する。端末の差分・承認内容を確認して進める。入力した宛先を含む実行ログや購読情報は公開しない。[deployの仕様](https://docs.aws.amazon.com/cdk/v2/guide/ref-cli-cmd-deploy.html)
+<details>
+<summary>任意：Schedulerを有効化する</summary>
 
-定期起動は手動試験中は無効のままとする。contextの使い方は次のローカル生成で確認できる。
+既定はDISABLED・毎日09:00 JST。recoveryScheduleEnabled=trueで有効化し、recoveryScheduleExpressionで式を変更できる。
 
 ```bash
-# 有効化する構成を生成するだけで、AWS上のScheduleは変更しない
+# 例：18:30起動のテンプレート生成
 npx cdk synth CloudOpsLabStack --lookups=false \
   -c recoveryScheduleEnabled=true \
   -c 'recoveryScheduleExpression=cron(30 18 * * ? *)' \
   --output /tmp/cloudops-scheduler-enabled
 ```
 
-AWSへ適用する場合は同じcontextをdiff・deployにも指定する。正常時も復旧処理と成功通知が走るため、用途を確認してから有効化する。指定を省いてデプロイすると既定の無効設定へ戻る。
+適用時は同じcontextをdiff・deployに指定。正常時も起動・通知する。contextを省くとデプロイ時に無効へ戻る。
+
+</details>
 
 <a id="verify"></a>
 ## 6. デプロイ後の追加作業・動作確認
 
-1. CloudFormationでCREATE_COMPLETE／UPDATE_COMPLETEを確認し、OutputsのInstanceId、TopicArn、DashboardName、StateMachineArn、RecoveryDocumentNameを確認する。
-2. 宛先へ届くSNS購読確認メールを承認する。承認前はアラーム・復旧結果のメールは届かない。
-3. [接続手順](operations.md#connect)でSSMからEC2へ接続し、cloud-init完了、Apacheのactive、HTTP 200と本文OKを確認する。パブリックIPのブラウザ表示は確認方法に使わない。
-4. [監視確認](operations.md#monitoring)・[ログ確認](operations.md#logs)で、実データと次元、両ログ到着、保持7日、Dashboardを別々に確認する。
-5. 既存EC2の更新では[Agent反映](operations.md#agent)を行い、[復旧手順](operations.md#recovery)でコマンド完了・HTTP・メールを確認する。
+1. CloudFormationのCREATE_COMPLETE／UPDATE_COMPLETEとOutputsを確認する。
+2. SNS購読確認メールを承認する。
+3. [SSM接続](operations.md#connect)後、EC2内で`sudo cloud-init status --wait`の完了を待ち、以下を確認する。
 
-cloud-initが終わる前に復旧試験を始めない。実行履歴・時刻・期待値・実測を記録し、既存のT01〜T03の記録は上書きせず別試験として残す。
+| 確認対象・手順 | 期待結果 |
+|---|---|
+| [Apache](operations.md#health) | active、HTTP 200、本文OK |
+| [メトリクス・Dashboard](operations.md#monitoring) | 対象EC2の3系列とアラーム状態を表示 |
+| [ログ](operations.md#logs) | access・errorの到着、保持7日 |
+| [復旧ワークフロー](operations.md#recovery) | Success・終了コード0、HTTP正常、成功メール |
+
+既存EC2の更新時のみ[Agent設定を反映](operations.md#agent)する。
 
 <a id="cleanup"></a>
 ## 7. 環境の削除と残存リソースの確認
 
-必要な証跡を保存し、対象アカウントとスタックを再確認してから実行する。
+証跡を保存し、対象アカウント・スタックを確認する。
 
 ```bash
-# アプリの管理リソースを削除する。確認プロンプトを読んで実行する
 npx cdk destroy CloudOpsLabStack --profile portfolio
-# 削除完了の履歴を確認する（同名履歴が複数ある場合は削除時刻も照合する）
+# 削除履歴を確認。同名履歴は時刻も照合
 aws cloudformation list-stacks --profile portfolio --region ap-northeast-1 \
   --stack-status-filter DELETE_COMPLETE \
   --query "StackSummaries[?StackName=='CloudOpsLabStack'].[StackName,StackStatus,DeletionTime]" \
   --output table
 ```
 
-削除失敗時はCloudFormationイベントと残ったリソースを調べる。削除完了後も、以下をコンソールの対象ID・名前と照合する。
+失敗時はCloudFormationイベントを調べ、完了後も以下を照合する。
 
-| 確認対象 | 確認点 |
+| 対象 | 確認点 |
 |---|---|
-| EC2・EBS・IPv4・ネットワーク | 対象EC2が終了、ルートEBSが削除、自動割当IPv4が解放、VPC・サブネット・IGW・ルート・専用SGが削除 |
-| CloudWatch・SNS | 3アラーム、Dashboard、2ロググループ、トピック・購読が削除。過去のメトリクス履歴表示は残存課金リソースと区別 |
-| 復旧・IAM | ステートマシン、専用SSM文書、Schedule、アプリ用ロール・ポリシー・プロファイルが削除 |
-| CDKToolkit | アプリとは別管理。資産用S3・ECR等を確認し、他アプリが使う共有基盤は削除しない |
+| アプリ資源 | EC2終了・EBS削除・IPv4解放、VPC一式・アラーム・Dashboard・ログ・SNS・SSM文書・ワークフロー・Schedule・アプリIAMの削除 |
+| CDKToolkit | 別管理のS3・ECR等が残る。共有基盤は削除しない |
 
-ログの7日保持はリソースの自動削除ではない。既定Schedule Groupもアプリ専用の作成物ではない。請求データには反映遅延があるため、対象期間とサービスを絞って残る費用を確認する。
+停止中もEBS等は課金され、ログ保持7日は自動撤去ではない。請求反映後も対象期間・サービスの費用を確認する。
 
 <a id="troubleshooting"></a>
 ## 8. 構築時のエラー
 
-| 症状 | 確認すること |
+| 症状 | 対処 |
 |---|---|
-| npm ci・build失敗 | Node/npmバージョンとpackage-lock.jsonを確認し、npm ciで依存関係を再取得 |
-| 認証切れ・AccessDenied | SSO再ログイン、対象プロファイル・ロール、Bootstrap・CloudFormation・IAM権限 |
-| 固定名の競合 | /portfolio/apache/*やPortfolio-RecoverApacheが競合していないか、既存資源の所属スタックを確認 |
-| EC2は作成済みだがSSM・Apacheが使えない | [接続・初期化調査](operations.md#troubleshooting)。UserData失敗でもスタック完了だけでは判定できない |
+| npm ci・build失敗 | Node/npmとロックファイルを確認し、npm ciで再取得 |
+| 認証期限切れ | `aws login --profile portfolio`で再認証。SSO方式は4章参照 |
+| AccessDenied | プロファイル・ロール・IAM権限を確認 |
+| 固定名の競合 | 競合する資源の所属スタックを確認 |
+| SSM・Apacheの異常 | [初期化・接続を調査](operations.md#troubleshooting)。cloud-init完了も確認 |
